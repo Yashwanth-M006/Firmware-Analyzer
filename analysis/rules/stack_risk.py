@@ -10,7 +10,8 @@ def check_stack_risk(
     stack_capacity: int,
     linker_symbols: dict,
     linker_regions: dict,
-    chip_regions: dict
+    chip_regions: dict,
+    stack_cap_src: str = '_Min_Stack_Size from map/ld',
 ) -> List[Finding]:
     findings = []
     
@@ -46,7 +47,12 @@ def check_stack_risk(
                 rule="stack_overflow_risk",
                 severity=severity,
                 tag="[STATIC]",
-                message=f"Worst-case call chain: {' -> '.join(call_chain)}\n  Stack usage: {max_depth:,} / {stack_capacity:,} bytes ({pct:.1f}%) - {stack_capacity - max_depth} byte margin",
+                message=(
+                    f"Worst-case call chain: {' -> '.join(call_chain)}\n"
+                    f"  Stack usage: {max_depth:,} / {stack_capacity:,} bytes ({pct:.1f}%)"
+                    f" - {stack_capacity - max_depth} byte margin\n"
+                    f"  Capacity source: {stack_cap_src}"
+                ),
                 fix="Increase stack size in linker script or reduce local variables."
             ))
             

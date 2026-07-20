@@ -109,23 +109,42 @@ def parse_map_special_symbols(filepath: str) -> dict:
     Extracts special linker-assigned symbols from the map file.
     These are more reliable than parsing the .ld because the linker
     resolves all expressions (like ORIGIN(SRAM)+LENGTH(SRAM)) to final values.
-    Looks for lines like:
-        0x0000000020020000                _estack = ORIGIN (SRAM) + LENGTH (SRAM)
-        0x0000000020001034                __bss_end__ = .
-    Returns {symbol_name: address_int}
+
+    Handles two formats:
+      Full address (8+ hex digits):
+        0x0000000020020000   _estack = ORIGIN (SRAM) + LENGTH (SRAM)
+        0x0000000020001034   __bss_end__ = .
+      Short constant (e.g. _Min_Stack_Size):
+        0x0000000000000400   _Min_Stack_Size = 0x400
+
+    Returns {symbol_name: int_value}
     """
     import re
     special_syms = {}
-    # Absolute symbol assignments in the map file
-    # Format: 0xADDRESS[spaces]SYMBOL_NAME
-    abs_pattern = re.compile(r'^\s*(0x[0-9a-fA-F]{8,})\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|$)')
-    
-    INTERESTING = {'_estack', '__bss_end__', '_ebss', '_sbss', '_sdata', '_edata',
-                   '_Min_Stack_Size', '__stack_start', '__stack_end'}
-    
+
+    # Full-address lines (8+ hex nibbles) — covers _estack, __bss_end__, etc.
+    abs_pattern = re.compile(
+        r'^\s*(0x[0-9a-fA-F]{8,})\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|$)'
+    )
+    # Short-constant lines (any length) — catches _Min_Stack_Size = 0x400
+    short_pattern = re.compile(
+        r'^\s*(0x[0-9a-fA-F]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|$)'
+    )
+
+    INTERESTING = {
+        '_estack', '__bss_end__', '_ebss', '_sbss', '_sdata', '_edata',
+        '_Min_Stack_Size', '_Min_Heap_Size',
+        '__stack_start', '__stack_end', '__bss_start__',
+        '_heap_end', 'end',
+    }
+
     with open(filepath, 'r', encoding='utf-8') as f:
         for line in f:
+            # Try the full-address pattern first (most common)
             m = abs_pattern.match(line)
+            if not m:
+                # Fall back to short-constant pattern
+                m = short_pattern.match(line)
             if m:
                 addr = int(m.group(1), 16)
                 sym = m.group(2)

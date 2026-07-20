@@ -132,8 +132,57 @@ def main():
         if 'main' in call_graph or 'main' in stack_usage:
             main_max_d, main_max_c, _ = analyze_all_stacks(call_graph, stack_usage, ['main'])
         
-        stack_cap = merged_linker_symbols.get('_Min_Stack_Size', 4096)
-        findings.extend(check_stack_risk(max_d, max_c, has_rec, stack_cap, merged_linker_symbols, linker_regions, chip_regions))
+        # ---------------------------------------------------------------------------
+        # Stack capacity resolution — priority order:
+        #
+        #  1. _Min_Stack_Size from the map file (most explicit, now correctly parsed
+        #     for short hex values like 0x400 that were previously silently skipped).
+        #
+        #  2. __stack_end - __stack_start: both emitted by CubeMX-style scripts that
+        #     declare a named .stack section with explicit start/end markers.
+        #
+        #  3. _estack - __stack_start: _estack is the hardware initial SP (top of RAM);
+        #     __stack_start marks the bottom of the reserved section. Their difference
+        #     is exactly the reserved stack region.
+        #
+        #  4. _estack - __bss_end__: implicit headroom when no named stack section
+        #     exists. This is the worst-case available space; BSS growth silently
+        #     reduces it (see stack_bss_proximity rule).
+        #
+        #  5. 4096 bytes — last-resort default. Printed as a warning so the user
+        #     knows the analysis may be unreliable.
+        # ---------------------------------------------------------------------------
+        def resolve_stack_capacity(syms: dict) -> tuple:
+            """Returns (capacity_bytes, source_description)."""
+            # Priority 1: explicit _Min_Stack_Size
+            if '_Min_Stack_Size' in syms and syms['_Min_Stack_Size'] > 0:
+                return syms['_Min_Stack_Size'], '_Min_Stack_Size from map/ld'
+
+            # Priority 2: __stack_end - __stack_start (named section markers)
+            s_start = syms.get('__stack_start', 0)
+            s_end   = syms.get('__stack_end',   0)
+            if s_end > s_start > 0:
+                return s_end - s_start, '__stack_end - __stack_start'
+
+            # Priority 3: _estack - __stack_start
+            estack = syms.get('_estack', 0)
+            if estack > s_start > 0:
+                return estack - s_start, '_estack - __stack_start'
+
+            # Priority 4: _estack - __bss_end__ (implicit headroom)
+            bss_end = syms.get('__bss_end__', syms.get('_ebss', 0))
+            if estack > bss_end > 0:
+                return estack - bss_end, '_estack - __bss_end__ (implicit headroom — BSS growth reduces this)'
+
+            # Priority 5: hardcoded default
+            import sys
+            print('[WARNING] Could not determine stack capacity from map/ld symbols; '
+                  'using fallback 4096 bytes. Provide _Min_Stack_Size in your linker '
+                  'script for accurate analysis.', file=sys.stderr)
+            return 4096, 'fallback default'
+
+        stack_cap, stack_cap_src = resolve_stack_capacity(merged_linker_symbols)
+        findings.extend(check_stack_risk(max_d, max_c, has_rec, stack_cap, merged_linker_symbols, linker_regions, chip_regions, stack_cap_src=stack_cap_src))
 
     # Rule 9: Stack-BSS proximity (zero gap detection — Test 5 pattern)
     findings.extend(check_stack_bss_proximity(
