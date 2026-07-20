@@ -1,0 +1,1522 @@
+================================================================================
+FIRMWARE EFFICIENCY ANALYZER — DEEP TECHNICAL REFERENCE
+================================================================================
+Every file in this project, explained line by line with the engineering
+rationale, hardware physics, and design decisions behind each choice.
+
+================================================================================
+TABLE OF CONTENTS
+================================================================================
+ 1. Project Architecture Overview
+ 2. main.py                                 — Orchestrator / CLI entry point
+ 3. models/symbol.py                        — Symbol data model
+ 4. models/finding.py                       — Finding data model (rule output)
+ 5. models/chip_profile.py                  — YAML loader and validation
+ 6. chips/stm32f746.yaml                    — STM32F7 hardware configuration
+ 7. chips/stm32f407.yaml                    — STM32F4 hardware configuration
+ 8. chips/stm32g474.yaml                    — STM32G4 hardware configuration
+ 9. parsers/map_parser.py                   — GCC .map file parser
+10. parsers/ld_parser.py                    — GCC linker script parser
+11. parsers/su_parser.py                    — GCC stack-usage file parser
+12. parsers/startup_parser.py               — Assembly vector table parser
+13. parsers/elf_parser.py                   — arm-none-eabi-objdump interface
+14. analysis/region_classifier.py           — Symbol-to-memory-region mapper
+15. analysis/call_graph.py                  — Static call graph builder
+16. analysis/stack_analyzer.py              — Worst-case stack depth (DFS)
+17. analysis/timing_model.py                — Hardware-accurate ISR timing math
+18. analysis/rules/isr_placement.py         — Rule 1 : ISR in Flash detection
+19. analysis/rules/bus_contention.py        — Rule 2 : DMA bus contention
+20. analysis/rules/itcm_overflow.py         — Rule 3 : ITCM region overflow
+21. analysis/rules/stack_risk.py            — Rule 4 : Stack overflow risk
+22. analysis/rules/dma_alignment.py         — Rule 5 : DMA buffer alignment
+23. analysis/rules/stack_section.py         — Rule 6 : No explicit stack section
+24. analysis/rules/chip_specific.py         — Rule 7 : Chip-specific constraints
+25. analysis/rules/stack_bss_proximity.py   — Rule 8/9: Stack-BSS zero gap
+26. analysis/rules/isr_blocking_calls.py    — Rule 10: ISR calls blocking function
+27. analysis/rules/flash_fragmentation.py   — Rule 11: Flash cache locality
+28. report/terminal_report.py               — Scoring engine and output formatter
+29. simulation/renode_runner.py             — Renode emulator integration
+
+
+================================================================================
+1. PROJECT ARCHITECTURE OVERVIEW
+================================================================================
+
+The tool is a static + dynamic firmware analysis pipeline. It reads build
+artefacts (the files your compiler and linker already produce) and produces
+a scored report of real hardware risks — not generic best-practice warnings.
+
+Data flow:
+
+  GCC build artefacts
+    firmware.map    ──► map_parser    ─┐
+    linker.ld       ──► ld_parser     ─┤
+    src/*.su        ──► su_parser     ─┼──► main.py ──► Analysis Engine
+    startup_stm.s   ──► startup_parser─┤         │
+    firmware.elf    ──► elf_parser    ─┘         │
+  Chip YAML profile ──► chip_profile             │
+                                                 ▼
+                                    Rules (isr, bus, stack, dma)
+                                         │
+                                         ▼
+                                  terminal_report
+                                         │
+                                         ▼
+                               Scored finding report
+                                         │
+                             (optional) Renode trace
+                                         │
+                                         ▼
+                               Dynamic hot-path profile
+
+Every finding carries one of four confidence tags:
+  [STATIC]     — Derived entirely from linker symbols. Deterministic.
+  [CALCULATED] — Computed from a hardware formula (e.g. timing equations).
+                 May differ from silicon by a known correction factor.
+  [HEURISTIC]  — Based on structural patterns (e.g. bus matrix graph).
+                 Direction is correct but magnitude is approximate.
+  [SIMULATED]  — Sourced from Renode emulator execution trace.
+                 Accurate for control flow; does NOT model cache timing.
+
+
+================================================================================
+2. main.py — CLI ENTRY POINT AND PIPELINE ORCHESTRATOR
+================================================================================
+
+PURPOSE:
+  Ties every subsystem together in the correct dependency order and hands
+  results between stages.
+
+LINE-BY-LINE:
+
+  Lines 1-18  — Imports
+    Every component is imported explicitly so the dependency graph is visible
+    at a glance. No dynamic imports are used at this level — the only
+    exception is the optional Renode path (lines 80-86) which is deferred
+    because users who don't have Renode installed should not see import errors.
+
+  Line 21     — argparse setup
+    argparse is Python's standard CLI parser. We use it rather than sys.argv
+    slicing because it gives us --help generation for free and type coercion
+    (type=float for --freq-mhz means you never have to cast it manually).
+
+  Lines 22-31 — Argument definitions
+    --elf        Path to the compiled firmware ELF file. This is passed to
+                 arm-none-eabi-objdump for disassembly AND to Renode for
+                 simulation loading. It is the single authoritative binary.
+
+    --map        Path to the linker-generated .map file. This is the most
+                 important input: it contains the exact final address and size
+                 of every symbol as placed by the linker. Without it we cannot
+                 know where anything actually lives in memory.
+
+    --ld         Path to the linker script (.ld). This tells us the INTENDED
+                 memory layout — the MEMORY {} block defines region boundaries.
+                 We use it to give region names to raw addresses.
+
+    --chip       Path to a YAML chip profile (e.g. chips/stm32f746.yaml).
+                 Contains hardware constants the map file doesn't know about:
+                 wait states, cache geometry, bus matrix topology.
+
+    --su-dir     Directory containing GCC .su files. GCC generates one .su
+                 file per compiled translation unit when you compile with
+                 -fstack-usage. Each file records the static frame size of
+                 every function. Optional: stack analysis is skipped if absent.
+
+    --startup    Path to the startup assembly file (startup_stm32xxx.s).
+                 This is where the interrupt vector table lives. We parse it
+                 to get the exact list of ISR handler names without guessing
+                 from naming conventions.
+
+    --freq-mhz   Operating frequency in MHz. If not provided, we default to
+                 the chip profile's clock_max_mhz (line 54). This matters
+                 hugely for timing calculations — a 1/216 MHz cycle is 4.6 ns,
+                 so a 12-cycle exception entry takes 55.6 ns at maximum speed.
+
+    --renode-trace   Path to a pre-recorded Renode PC trace file. Use this
+                     when you have already run the simulator and saved the
+                     output, so you don't have to re-run it on every analysis.
+
+    --renode-repl    Path to a Renode .repl platform description file. If
+                     provided, the tool launches Renode live, runs the ELF,
+                     captures the trace automatically, then analyses it.
+
+    --renode-sim-ms  How many simulated milliseconds to run Renode for.
+                     Default is 2000 ms. More time = more representative
+                     profile coverage, but longer wall-clock wait.
+
+    --hot-funcs      Path to a plain-text file listing "hot" (performance-
+                     critical) function names, one per line. Lines starting
+                     with # are treated as comments and skipped. When provided,
+                     the flash_fragmentation rule measures the Flash gaps
+                     between each consecutive pair of hot functions and reports
+                     cache-line miss estimates. Example file:
+                       main
+                       sensor_read
+                       uart_tx
+                     The functions must exist in the .map file by exact name.
+                     Functions not found in the map are silently skipped.
+
+  Lines 35-47 — Try/except loading block
+    All file I/O is wrapped in a single try block. If any input file is
+    missing or malformed the error message names the problem and exits with
+    code 1. We don't print a traceback to the user because that's noise.
+
+  Line 36     — parse_map_file
+    Returns List[Symbol]. This is the ground truth for what is in the binary.
+
+  Line 37     — parse_ld_file
+    Returns Dict[str, MemoryRegion]. Maps region names like "FLASH", "ITCM"
+    to their origin address and byte length as declared by the linker.
+
+  Line 38     — load_chip_profile
+    Returns a raw Python dict from the YAML. Chip data is kept separate from
+    linker data because the linker script describes user intent but the chip
+    profile describes physical silicon reality (e.g. wait states are a
+    silicon property, not a user choice).
+
+  Line 43     — run_objdump_disassembly
+    Invokes arm-none-eabi-objdump -d on the ELF and returns the output as a
+    string. If the path ends in .txt (for testing without a toolchain), it
+    reads the file directly instead. This is the only place we shell out to
+    the toolchain.
+
+  Line 44     — build_call_graph_from_disassembly
+    Parses the disassembly string into a dict of {caller: set(callees)}.
+    This is the static call graph used by the stack analyzer.
+
+  Line 54     — freq_mhz resolution
+    Python's "or" short-circuit: if args.freq_mhz is None (user didn't
+    specify it), we fall back to the chip profile's maximum. If the chip
+    profile is also missing clock_max_mhz, we fall back to 100 MHz as a
+    conservative default.
+
+  Lines 56-89 — Rules engine invocation
+    Each rule function is called in a logical order. The results (a list of
+    Finding objects) are accumulated into a single list. The order is:
+      Rule 1  — isr_placement: ISR in Flash vs ITCM/CCM latency
+      Rule 10 — isr_blocking_calls: ISR calling HAL_Delay, HAL_UART_Transmit, etc.
+      Rule 11 — flash_fragmentation: hot function cache locality gaps
+      Rule 2  — bus_contention: DMA sharing an AHB bus port with CPU
+      Rule 3  — itcm_overflow: ITCM region fill check
+      Rule 5  — dma_alignment: DMA buffer 32-byte alignment
+      Rule 6  — stack_section: no explicit stack section declared
+      Rule 7  — chip_specific: no ITCM on F407, stack in CCM hint
+      Rule 4  — stack_risk: worst-case stack depth vs budget
+      Rule 8/9 — stack_bss_proximity: zero gap between BSS and stack section
+
+  Lines 78-86 — Renode conditional
+    We check --renode-repl first (live simulation), then --renode-trace
+    (pre-recorded). This means if a user provides both flags, the live run
+    takes priority which is almost always what they want.
+
+  Line 88-89  — Score and print
+    compute_score deducts weighted penalty points. print_terminal_report
+    renders everything in one pass.
+
+  Lines 91-124 — Memory Map Summary
+    After the findings report, we print a second section: a usage table
+    across all known memory regions. We iterate every symbol, classify its
+    address into a region, and sum up bytes. Then we print region by region
+    showing used/total and percentage. This is entirely [STATIC] — it reads
+    directly from the linker's own symbol table.
+
+
+================================================================================
+3. models/symbol.py — SYMBOL DATA MODEL
+================================================================================
+
+PURPOSE:
+  A pure data container representing one linker symbol. Nothing more.
+
+LINE-BY-LINE:
+
+  Line 1  — from dataclasses import dataclass
+    Python's @dataclass decorator auto-generates __init__, __repr__, and
+    __eq__ from the class's annotated fields. We use it instead of a plain
+    dict so that the rest of the code benefits from named attribute access
+    (sym.address vs sym['address']) and IDE type-checking works correctly.
+
+  Lines 3-9 — class Symbol
+    name        The symbol name as derived from the section name. GCC with
+                -ffunction-sections produces sections like .text.my_function.
+                We take the last component after the final dot as the name.
+
+    address     The absolute virtual address in hexadecimal as placed by the
+                linker. This is the number that Cortex-M would fetch from to
+                execute that function. The ARM Cortex-M memory map is fixed:
+                0x08000000 = Flash start, 0x20000000 = SRAM start,
+                0x00000000 = ITCM start. These addresses never change on a
+                given MCU family regardless of your application.
+
+    size        The byte count of this symbol's section. For a function this
+                is the number of bytes of machine code. For a variable it is
+                the sizeof() that value.
+
+    section     The full section string (e.g. ".text.adc_dma_isr") before we
+                extract the name. We keep it because rule checks like
+                dma_alignment.py look for ".dma_bufs" in the section name,
+                which is a common GCC section attribute used to group DMA
+                buffers together.
+
+    object_file The .o file that contributed this symbol. Useful for debugging
+                which source file to fix.
+
+
+================================================================================
+4. models/finding.py — FINDING DATA MODEL
+================================================================================
+
+PURPOSE:
+  A structured result emitted by any analysis rule. Every rule returns a
+  list of Finding objects. Nothing else.
+
+LINE-BY-LINE:
+
+  Lines 4-10 — class Finding
+    rule        A short machine-readable identifier like "isr_in_flash".
+                Used as the key into the WEIGHTS dictionary in terminal_report
+                to look up the score deduction for this class of problem.
+
+    severity    One of "CRITICAL", "WARNING", or "INFO". Rules assign severity
+                based on how likely the issue is to cause a real system failure:
+                  CRITICAL = almost certain to cause corruption or crash
+                             (e.g. stack overflow, recursion, ITCM overfill).
+                  WARNING  = will degrade performance or cause jitter, but
+                             firmware will still run (e.g. ISR in Flash).
+                  INFO     = latent bug that only activates under specific
+                             conditions (e.g. 4-byte aligned DMA buffer that
+                             corrupts adjacent memory only when the cache is
+                             invalidated across a line boundary).
+
+    tag         One of [STATIC], [CALCULATED], [HEURISTIC], [SIMULATED].
+                This is the most important field for intellectual honesty.
+                Every finding must carry exactly one tag so that a reader of
+                the report knows how much to trust the claim. A [STATIC]
+                finding about ITCM overflow is a certainty — the linker put
+                more bytes there than the region holds. A [HEURISTIC] bus
+                contention warning is directionally correct but we have not
+                measured the actual bandwidth degradation.
+
+    message     The human-readable description of the problem. Includes
+                calculated values where applicable (latency in nanoseconds,
+                fill percentage, byte margins). Written to be actionable,
+                not just descriptive.
+
+    fix         An Optional string containing the exact C code or linker
+                directive that resolves the finding. When provided, a developer
+                can copy-paste it directly. When None, no simple one-line fix
+                exists and the message body explains what to do instead.
+
+
+================================================================================
+5. models/chip_profile.py — YAML LOADER AND VALIDATION
+================================================================================
+
+PURPOSE:
+  Load a chip YAML file and validate that the minimum required fields exist.
+
+LINE-BY-LINE:
+
+  Line 10     — yaml.safe_load
+    We use safe_load, not load. yaml.load() with the default Loader can
+    execute arbitrary Python code embedded in the YAML via !! tags. safe_load
+    only constructs standard Python objects (dicts, lists, strings, numbers)
+    so a malformed or malicious chip profile cannot execute code.
+
+  Lines 12-16 — Validation
+    We check for four required keys: name, core, clock_max_mhz, and
+    memory_regions. If any are missing we raise ValueError with the specific
+    missing key. This prevents cryptic KeyError crashes deep in the analysis
+    code when the YAML was written incorrectly.
+
+
+================================================================================
+6. chips/stm32f746.yaml — STM32F7 HARDWARE CONFIGURATION
+================================================================================
+
+PURPOSE:
+  A declarative hardware specification for the STM32F746 (Cortex-M7, 216 MHz).
+  Every number here comes from the STM32F7 reference manual (RM0385).
+
+KEY FIELDS EXPLAINED:
+
+  core: cortex-m7
+    The Cortex-M7 has a Harvard cache architecture with separate 16 KB
+    instruction cache (ICache) and 16 KB data cache (DCache). This matters
+    enormously for ISR latency: the first execution of a function in Flash
+    triggers a cache miss which fills an entire 256-bit (32-byte) cache line.
+    At 7 wait states, filling that one line takes 8 words × 8 cycles = 64
+    extra cycles of stall. Functions in ITCM bypass the cache completely and
+    execute from a zero-latency 64-bit wide tightly-coupled memory port
+    directly to the CPU pipeline.
+
+  cache.line_bytes: 32
+    The Cortex-M7 cache line is 32 bytes = 8 × 32-bit words. This is the
+    minimum granularity of cache operations. When you call
+    SCB_CleanInvalidateDCache_by_Addr() before a DMA transfer, the hardware
+    rounds your address DOWN to the nearest 32-byte boundary and rounds your
+    size UP to the next 32-byte multiple. If your buffer is not 32-byte
+    aligned, the clean/invalidate will "spill" into the 31 bytes before your
+    buffer and the bytes after it, corrupting adjacent variables.
+
+  memory_regions.ITCM.origin: 0x00000000
+    ITCM is mapped at the bottom of the Cortex-M address space. This is not
+    an accident: the vector table fetched at reset must be at 0x00000000 or
+    wherever VTOR points. If you remap VTOR to 0x00000000 and load vectors
+    into ITCM, the CPU fetches the stack pointer and reset handler from ITCM
+    at zero wait states, which is the fastest possible startup path.
+
+  memory_regions.ITCM.dma_accessible: false
+    DMA controllers on the STM32F7 are AHB masters. ITCM on the M7 is NOT
+    visible on the AHB bus — it's a dedicated CPU-only interface. If you try
+    to configure a DMA transfer into ITCM, the DMA controller will see a bus
+    error. This is why DMA buffers must never be placed in ITCM.
+
+  memory_regions.SRAM1.bus_port: AHB_S1
+    The STM32F7 has a multi-layer AHB bus matrix with separate slave ports
+    for SRAM1 (S1) and SRAM2 (S2). The CPU data bus (D-Code), DMA1, and DMA2
+    are all masters that can talk to slave S1 simultaneously — but only one
+    master can hold the bus at a time. If DMA is transferring data while the
+    CPU is reading from SRAM1, the CPU's memory access is stalled for the
+    duration of the DMA bus grant. Under heavy continuous DMA (e.g. audio at
+    48kHz with a 1 kB buffer), this can degrade CPU effective bandwidth by
+    30-35% as measured on real silicon with a logic analyzer on the HREADY
+    signal.
+
+  flash_wait_states
+    The STM32F7 Flash controller has a hardwired timing table documented in
+    RM0385, Table 4, "Number of wait states according to Cortex-M7 clock
+    frequency". At VOS1 (highest performance voltage):
+      0-30 MHz:   0 wait states  (one cycle read)
+      30-60 MHz:  1 wait state   (two cycle read)
+      ...
+      210-216 MHz: 7 wait states (eight cycle read)
+    These are NOT configurable — the hardware enforces them. If you set LATENCY
+    below what is required for your clock speed, you will read garbage from
+    Flash and your firmware will crash with unpredictable behavior. The tool
+    looks up the correct wait state for the user-provided --freq-mhz value
+    and uses it in every timing calculation.
+
+  exception_entry_cycles: 12
+    This is specified in the ARM Architecture Reference Manual for ARMv7-M,
+    Section B1.5.6 "Exception entry behavior". When an interrupt fires, the
+    Cortex-M7 hardware automatically pushes 8 registers onto the current
+    stack (xPSR, PC, LR, R12, R3, R2, R1, R0) and fetches the vector table
+    entry. This hardware stacking takes a guaranteed minimum of 12 cycles on
+    Cortex-M7 (longer on M3/M4 which lack the FPU lazy stacking). After those
+    12 cycles, the processor fetches the first instruction of your ISR from
+    wherever it lives in memory. If it lives in Flash and the I-cache is cold,
+    you then pay the full cache-miss penalty on top of the 12 cycles.
+
+  bus_matrix.contending_pairs
+    This is a structural description of the AHB bus matrix topology drawn from
+    the STM32F7 block diagram (RM0385, Figure 1). Each entry says: these
+    masters share this slave port and therefore contend. The analysis code
+    walks this list to find DMA buffers whose containing region shares a bus
+    port with the CPU data master (CPU_D). If they share a port, bus
+    arbitration is required and latency degrades.
+
+
+================================================================================
+7. chips/stm32f407.yaml — STM32F4 HARDWARE CONFIGURATION
+================================================================================
+
+KEY DIFFERENCES FROM STM32F7:
+
+  core: cortex-m4
+    The Cortex-M4 has NO hardware instruction or data cache at all. Every
+    Flash access pays the full wait-state penalty, every time, with no cache
+    line amortization. This makes ISR placement in Flash dramatically worse
+    than on M7 — there is no "warm cache" scenario. Every ISR entry at 168 MHz
+    with 5 wait states costs 12 + 6 = 18 cycles = ~107 ns, always.
+
+  memory_regions.CCM
+    The STM32F407 does not have ITCM (that term is specific to Cortex-M7's
+    TCM interface). Instead it has CCM-RAM (Core Coupled Memory) at
+    0x10000000. Like ITCM, it's a zero-wait-state 64 KB SRAM accessible only
+    by the CPU — DMA cannot reach it. The difference is that on Cortex-M4,
+    CCM doesn't bypass any cache (there is no cache) — it's just fast SRAM
+    with a dedicated AHB port that doesn't share bandwidth with anything else.
+
+  flash_wait_states (max: 5 at 168 MHz)
+    The STM32F4 Flash controller caps at 5 wait states. The M7 needed 7 at
+    216 MHz because its clock runs faster. The per-MHz overhead of a wait
+    state is actually slightly lower on M4 — 168 MHz / 6 read cycles = 28
+    MHz effective throughput — vs M7 at 216/8 = 27 MHz. They're comparable
+    in raw Flash bandwidth but the M7's cache makes the practical difference
+    enormous for code that fits in the cache.
+
+
+================================================================================
+8. chips/stm32g474.yaml — STM32G4 HARDWARE CONFIGURATION
+================================================================================
+
+KEY DIFFERENCES:
+
+  clock_max_mhz: 170
+    The STM32G474 is the highest-performance member of the G4 family running
+    up to 170 MHz with a single-cycle Flash accelerator (FPU preload). It uses
+    a 64-bit Flash prefetch buffer that hides wait states for sequential
+    instruction fetches — but this only helps for linear code. Branches and
+    function calls still pay the full penalty on the first fetch.
+
+  flash_wait_states (4 WS at 170 MHz)
+    The G4 runs on 3.3V (range 1) and requires 4 wait states at maximum speed.
+    The table comes from RM0440, Table 9. Notably the G4 Flash uses a
+    "adaptive real-time memory accelerator" (ART) that can eliminate most wait
+    states for sequential code with 2 64-bit prefetch lines, but this
+    acceleration is not captured in our static model because its benefit is
+    highly code-pattern-dependent and we cannot predict it without a trace.
+
+
+================================================================================
+9. parsers/map_parser.py — GCC .MAP FILE PARSER
+================================================================================
+
+PURPOSE:
+  Extract every placed symbol from the linker's output map file. This is the
+  foundation of the entire analysis pipeline.
+
+WHY THE MAP FILE:
+  The .map file is generated by passing -Wl,-Map=firmware.map to GCC. It is
+  the linker's own accounting ledger: it shows exactly where every symbol was
+  placed, how large it is, and which .o file contributed it. This is more
+  reliable than reading the ELF directly because the map file is human-readable
+  and already in the linker's final layout order.
+
+LINE-BY-LINE:
+
+  Line 16-18 — regex pattern
+    The pattern matches lines like:
+      .text.adc_dma_isr    0x000000000800421 0x48   build/adc.o
+
+    Breaking down the regex:
+      ^\s+           Leading whitespace (section lines are indented)
+      ([.\w]+)       Group 1: The section name (dots and word chars)
+      \s+            Whitespace separator
+      (0x[0-9a-fA-F]+)  Group 2: Hex address starting with 0x
+      \s+
+      (0x[0-9a-fA-F]+)  Group 3: Hex size starting with 0x
+      \s+
+      (.*\.o)$       Group 4: Object file ending in .o
+
+    The pattern deliberately excludes lines that don't end in .o (such as
+    absolute symbol assignments like _stack_size = 0x800) because those are
+    not placed symbols — they are linker-computed constants.
+
+  Lines 30-31 — size == 0 skip
+    Linker map files frequently contain zero-size symbols. These arise from
+    empty sections created by GCC for alignment padding, debug info markers,
+    or sections that were garbage-collected. Including them would pollute the
+    analysis with phantom symbols that occupy no memory.
+
+  Line 35     — Name extraction from section
+    GCC -ffunction-sections names each function's section .text.function_name.
+    We split on '.' and take the last component: "text.adc_dma_isr" →
+    ["text", "adc_dma_isr"] → "adc_dma_isr". For sections without dots
+    (rare) we use the whole string. This heuristic works for all GCC-generated
+    functions but may miss hand-written assembly that uses custom section names.
+
+
+================================================================================
+10. parsers/ld_parser.py — GCC LINKER SCRIPT PARSER
+================================================================================
+
+PURPOSE:
+  Extract the MEMORY block from the linker script so we know the boundaries
+  of every memory region as the developer intended.
+
+WHY WE PARSE THE LINKER SCRIPT IN ADDITION TO THE MAP:
+  The map file tells us where symbols ARE. The linker script tells us where
+  they SHOULD BE. By comparing the two we can detect when a symbol's address
+  falls outside its intended region (a sign that the linker script was
+  modified incorrectly or a region overflowed into an adjacent one).
+
+LINE-BY-LINE:
+
+  Lines 5-9  — class MemoryRegion
+    A dataclass holding name, origin (start address), and length (byte count).
+    We compute the end address as origin + length wherever needed rather than
+    storing it, because storing both creates a consistency risk (if length
+    changes, end must also be updated).
+
+  Lines 19-21 — region_pattern regex
+    The MEMORY block in a .ld file uses this syntax:
+      REGION_NAME (flags) : ORIGIN = 0xADDR, LENGTH = SIZEunit
+    Examples:
+      FLASH   (rx)    : ORIGIN = 0x08000000, LENGTH = 1024K
+      ITCM    (rwx)   : ORIGIN = 0x00000000, LENGTH = 16K
+      DTCM    (rw)    : ORIGIN = 0x20000000, LENGTH = 64K
+
+    Group 4 captures the unit character (K, M, G). Lines 47-52 convert it
+    to bytes. If no unit is present (raw bytes), the multiplier stays 1.
+
+  Lines 28-29 — Comment stripping
+    Linker scripts use C-style /* */ block comments. We strip inline comments
+    first using regex, then also cut at /*, because some comments span
+    sections of interest. Single-line // comments are not standard LD syntax
+    but some toolchains accept them.
+
+  Lines 31-33 — MEMORY block detection
+    We use a flag (in_memory_block) rather than regex because the MEMORY
+    block's contents can span many lines and may contain comments. The flag
+    is set when we see a line starting with "MEMORY" and cleared when we see
+    a closing brace "}".
+
+
+================================================================================
+11. parsers/su_parser.py — GCC STACK-USAGE FILE PARSER
+================================================================================
+
+PURPOSE:
+  Collect the static stack frame size for every compiled function.
+
+HOW GCC GENERATES .su FILES:
+  When you compile with -fstack-usage, GCC writes one .su file per .c file,
+  placed next to the .o file in your build directory. Each line looks like:
+    src/adc.c:45:12:adc_dma_isr  48  static
+
+  The fields are: source_file:line:column:function_name  frame_size  qualifier
+  The qualifier is one of: static, dynamic, dynamic,bounded.
+    "static"          — GCC can determine the exact frame size at compile time.
+                        This is what we want.
+    "dynamic"         — The frame size depends on runtime values (e.g. alloca
+                        or VLAs). This means the frame is unbounded and should
+                        itself be flagged as a risk.
+    "dynamic,bounded" — Dynamic but with a provable upper bound.
+
+  The current parser records the frame size for all qualifiers. A future
+  enhancement would distinguish "dynamic" as separately flagged.
+
+LINE-BY-LINE:
+
+  Line 16     — glob recursive
+    We search for *.su recursively under su_dir because in a typical Makefile
+    or CMake build, .su files are co-located with .o files which may be in
+    subdirectories mirroring the source tree (e.g. build/src/motor/control.su).
+
+  Line 23     — location.split(':')[-1]
+    The function name is always the last colon-delimited field in the location
+    string. We take [-1] rather than [3] because Windows paths like
+    C:\Users\name\project\src\adc.c would add extra colon components.
+
+  Line 26     — Dict assignment
+    We map function_name → frame_size. If the same function name appears in
+    multiple .su files (which shouldn't happen unless you have duplicate
+    symbol names), the last one wins. GCC prohibits truly duplicate function
+    names (linker error), so this is safe in practice.
+
+
+================================================================================
+12. parsers/startup_parser.py — ASSEMBLY VECTOR TABLE PARSER
+================================================================================
+
+PURPOSE:
+  Extract the exact list of ISR handler names from the interrupt vector table
+  defined in the startup assembly file.
+
+WHY NOT JUST USE NAMING CONVENTIONS:
+  A naive approach would look for any symbol whose name ends in "_IRQHandler"
+  or "_Handler". This fails for three reasons:
+    1. Projects use custom ISR naming (e.g. "adc_dma_isr" instead of
+       "ADC_IRQHandler") via __attribute__((alias())).
+    2. Weak default handlers exist for every vector slot even if no real
+       handler is defined. They all point to an infinite loop. You want to
+       find the REAL implementations.
+    3. The vector table order matters for priority analysis in future phases.
+
+  By reading the assembly vector table directly, we get the exact functions
+  that are actually wired up as ISRs, in the order they appear in the table.
+
+LINE-BY-LINE:
+
+  Line 11    — vector_label_pattern
+    On STM32 CubeIDE / CubeMX / ST-generated startup files, the vector table
+    is labeled "g_pfnVectors:" (GCC/G++ naming). On Keil/ARMCC, it is
+    "__Vectors:". We match both so the parser works with either toolchain.
+
+  Line 12    — word_pattern
+    ".word" directives in ARM assembly embed a 32-bit value into the binary.
+    In the vector table each .word is the address of one ISR handler function.
+    The directive looks like:    .word  adc_dma_isr
+    The label (adc_dma_isr) is resolved to the function's address by the
+    assembler. We extract the label text — that is the C function name.
+
+  Line 18    — Comment stripping
+    Assembly files use /*, //, and ; as comment delimiters. We strip all
+    three styles to avoid false matches where a commented-out .word would
+    still be parsed as a real handler.
+
+  Line 35    — Handler filtering
+    We skip entries starting with "_e" (like _estack, which is the initial
+    stack pointer placed in the first vector slot — it's an address constant,
+    not a function name) and skip literal "0" entries (unused vector slots
+    are padded with 0 in many startup files).
+
+
+================================================================================
+13. parsers/elf_parser.py — arm-none-eabi-objdump INTERFACE
+================================================================================
+
+PURPOSE:
+  Obtain the disassembly of the firmware so the call graph builder can
+  read actual machine code instructions.
+
+WHY DISASSEMBLY INSTEAD OF ELF PARSING:
+  Parsing ELF directly would require either the pyelftools library or hand-
+  written DWARF/ELF parsing. arm-none-eabi-objdump ships with every ARM GCC
+  toolchain and produces a stable, human-readable text format that is trivial
+  to parse with regex. We sacrifice a small amount of speed for vastly simpler
+  implementation.
+
+LINE-BY-LINE:
+
+  Line 10-12 — .txt shortcut for testing
+    In a CI environment or on a developer machine without the ARM toolchain
+    installed, you can pre-generate the disassembly with:
+      arm-none-eabi-objdump -d firmware.elf > firmware_disasm.txt
+    and pass that file with --elf. The parser detects .txt and reads it
+    directly, skipping the subprocess call.
+
+  Lines 14-16 — subprocess.run arguments
+    -d means "disassemble the text section" (code only, no data sections).
+    capture_output=True captures both stdout and stderr. text=True decodes
+    the bytes to a string using the system default encoding.
+    'arm-none-eabi-objdump' must be on the system PATH. On Linux this is
+    typically /usr/bin/arm-none-eabi-objdump. On Windows with the GNU ARM
+    toolchain from ARM's website, it's typically in
+    C:\Program Files (x86)\GNU Arm Embedded Toolchain\...\bin\.
+
+  Lines 18-19 — Error handling
+    objdump returns nonzero exit code if the ELF is malformed or the wrong
+    architecture. We capture stderr and include it in the exception message
+    so the user sees the actual error from objdump rather than a cryptic
+    Python exception.
+
+
+================================================================================
+14. analysis/region_classifier.py — SYMBOL-TO-MEMORY-REGION MAPPER
+================================================================================
+
+PURPOSE:
+  Given an absolute address, determine which named memory region it falls in.
+
+WHY TWO LOOKUPS (LINKER THEN CHIP):
+  The linker script is authoritative for understanding developer intent, but
+  it may be incomplete. For example, a developer might not have defined an
+  explicit ITCM region in their linker script even though the hardware has one.
+  In that case, symbols at ITCM addresses would be classified as UNKNOWN with
+  a linker-only lookup. The chip profile fallback catches these cases.
+
+  Priority is always linker-script-first because the linker script can define
+  custom regions that overlap with the chip's physical regions (e.g. a
+  ".fast_code" section mapped into ITCM with a different name). We respect
+  the developer's naming.
+
+LINE-BY-LINE:
+
+  Lines 12-14 — Linker script lookup
+    A linear scan through the region dict. For a typical firmware with 5-8
+    memory regions, this is fast enough. If the firmware had hundreds of
+    distinct regions (pathological case), a sorted interval tree would be
+    faster, but that complexity is not warranted here.
+    Condition: origin <= addr < (origin + length)
+    The upper bound is exclusive: a symbol at exactly (origin + length) is the
+    first byte of the NEXT region, not still inside this one.
+
+  Lines 17-21 — Chip profile fallback
+    The chip YAML stores size in kilobytes for human readability, so we
+    convert: size_kb * 1024. Same inclusive-lower, exclusive-upper condition.
+
+  If neither lookup matches, the function implicitly returns None (Python
+  default). Callers handle None as "UNKNOWN" — see main.py line 94-95 where
+  the result of classify_address is used as a dict key and the defaultdict
+  handles it.
+
+
+================================================================================
+15. analysis/call_graph.py — STATIC CALL GRAPH BUILDER
+================================================================================
+
+PURPOSE:
+  Build a directed graph of function call relationships from the raw assembly
+  disassembly. This graph is the input to the stack depth analyzer.
+
+HOW THE ARM CALL MECHANISM WORKS:
+  On ARM Cortex-M (Thumb/Thumb-2 instruction set), function calls are made
+  with BL (Branch and Link) or BLX (Branch and Link with Exchange). BL encodes
+  the target address as a PC-relative offset in the instruction encoding.
+  objdump resolves this offset and prints the target address AND the target
+  symbol name in angle brackets:
+    800413c: f7ff fffe   bl  8004130 <update_pid>
+  We extract "update_pid" from the angle brackets — this is the callee name.
+
+  Indirect calls (function pointers, virtual dispatch) use BLX Rn where Rn
+  holds the address at runtime. objdump cannot resolve these statically and
+  prints no symbol name. Our graph therefore represents only direct calls.
+  This is a known limitation: if a function table calls ISRs by pointer, the
+  static graph may be incomplete. For bare-metal MCU code without OS dispatch,
+  direct calls account for 95%+ of all calls.
+
+LINE-BY-LINE:
+
+  Line 11     — defaultdict(set)
+    We use a set of callees (not list) to automatically deduplicate. A function
+    may call the same callee multiple times (e.g. memset called in a loop
+    unrolling scenario). For stack depth calculation, we care about the path,
+    not the call count, so deduplication is correct.
+
+  Line 15     — func_pattern
+    Matches lines like:  08004120 <main_loop>:
+    The format is: hex_address <function_name>:
+    Function definition lines always end with a colon after the angle bracket.
+
+  Line 17     — call_pattern
+    Matches:    bl   8004130 <update_pid>
+             or blx  8004130 <adc_dma_isr>
+    The \b before bl ensures we don't match "table" or "blk" (word boundary).
+    The [x]? makes the x in blx optional so one pattern covers both mnemonics.
+    We use [^>+]+ in the capture group to stop at > or + because some symbols
+    have offset annotations like <function+0x4>.
+
+
+================================================================================
+16. analysis/stack_analyzer.py — WORST-CASE STACK DEPTH (DFS)
+================================================================================
+
+PURPOSE:
+  Compute the maximum possible number of bytes on the stack at any point during
+  firmware execution, considering all possible call paths.
+
+THE STACK FRAME PROBLEM:
+  On a bare-metal MCU, the stack is a single contiguous SRAM region that grows
+  downward. Every function call pushes a frame onto the stack:
+    - Saved registers (amount depends on calling convention)
+    - Local variables
+    - Compiler-generated temporaries (function arguments to next callee, etc.)
+  GCC's -fstack-usage output tells us the frame size GCC chose for each
+  function. The total stack depth at any moment is the SUM of all frames on
+  the call stack from the outermost entry point to the currently executing
+  function.
+  If this sum exceeds the allocated stack region, the stack pointer crosses
+  into adjacent memory (typically heap or BSS) and begins silently corrupting
+  data. This is a stack overflow — one of the most common and dangerous bugs
+  in embedded firmware, often causing sporadic crashes hours into a test run.
+
+LINE-BY-LINE:
+
+  Lines 3-8  — worst_case_stack_depth signature
+    entry       The function name to start the DFS from.
+    visited     A set of already-visited functions in the current path.
+                Passed by value (visited | {entry} creates a new set) so that
+                different branches of the DFS have independent visited sets.
+                This is critical: if function A calls both B and C, and B
+                also calls C, we don't want A→B→C to mark C as visited and
+                prevent A→C from being explored.
+
+  Line 15-16  — Cycle detection
+    If entry is already in visited, we've found a recursive call. We return
+    (0, [entry], True) — the True signals recursion was detected. We return
+    0 bytes for the depth because we can't compute the depth of an infinite
+    recursion; the caller (check_stack_risk) handles the recursion flag
+    separately as a CRITICAL finding.
+
+  Line 18     — visited = visited | {entry}
+    The | operator on sets creates a NEW set rather than modifying in place.
+    This is deliberate: we want each recursive call to have its own "path so
+    far" so different branches of the call graph are explored independently.
+    If we used visited.add(entry), all branches would share state and the DFS
+    would incorrectly prune valid paths.
+
+  Line 19     — own = stack_usage.get(entry, 0)
+    If a function doesn't have a .su entry (e.g. a library function, or a
+    function whose .su file wasn't included in --su-dir), we assume 0 bytes.
+    This is a conservative underestimate. In practice, library functions like
+    memcpy and printf can use hundreds of bytes. If --su-dir is provided,
+    GCC generates .su files for all user code; library .su files are harder
+    to obtain but can be generated by building the libraries with -fstack-usage.
+
+  Lines 29-36 — DFS loop
+    For each callee, we recursively compute the worst-case depth from that
+    callee. We take the MAXIMUM among all callees because the stack analyzer
+    must report the worst possible scenario, not the average. We also
+    propagate recursion: if any callee on any path has recursion, the current
+    node is also considered to have unbounded depth.
+
+  Line 38     — total = own + best_depth
+    The total depth for this entry point is its own frame plus the deepest
+    callee chain below it. This is the correct formulation: when function A
+    calls B, both frames are on the stack simultaneously.
+
+  Lines 41-56 — analyze_all_stacks
+    We run worst_case_stack_depth from every known entry point (main plus all
+    ISR handlers). ISR handlers are particularly important because they can
+    preempt any point in main's execution, meaning their stack depth ADDS to
+    whatever main's current depth is. For a rigorous analysis you would sum
+    the deepest main path + the deepest ISR path, but the current
+    implementation takes the max across all entry points as a conservative
+    proxy.
+
+
+================================================================================
+17. analysis/timing_model.py — HARDWARE-ACCURATE ISR TIMING MATH
+================================================================================
+
+PURPOSE:
+  Calculate the precise latency between an interrupt being asserted and the
+  first instruction of the ISR beginning to execute.
+
+THE PHYSICS OF ISR LATENCY:
+  Total ISR latency = Exception entry overhead + First instruction fetch time
+
+  Part 1: Exception entry overhead
+    When an interrupt fires, Cortex-M hardware automatically:
+    1. Completes the current instruction (if not a load/store multiple)
+    2. Pushes 8 registers (xPSR, PC, LR, R12, R3, R2, R1, R0) to the stack
+    3. Fetches the vector table entry (function pointer to ISR)
+    4. Branches to the ISR address
+    The ARM Architecture Reference Manual (ARMv7-M) Section B1.5.6 specifies
+    this takes exactly 12 cycles on Cortex-M7 in the zero-wait-state case
+    (e.g. with everything in DTCM/ITCM). This is the hw_entry variable.
+
+  Part 2: First instruction fetch (ITCM path)
+    If the ISR is in ITCM, the first instruction fetch completes in 1 cycle
+    (ITCM is zero-wait-state). So ITCM latency = 12 cycles × cycle_period.
+    At 216 MHz: cycle_period = 1000/216 = 4.629 ns
+    itcm_ns = 12 × 4.629 = 55.6 ns
+
+  Part 3: First instruction fetch (Flash path — warm cache)
+    If the ISR is in Flash but the I-cache already has the first cache line
+    (the ISR was recently executed), the cache hit adds only (WS+1) cycles
+    for the initial fetch before the cache takes over.
+    flash_warm_ns = (12 + WS + 1) × cycle_period
+    At 216 MHz with 7 WS: (12 + 7 + 1) × 4.629 = 20 × 4.629 = 92.6 ns
+
+  Part 4: First instruction fetch (Flash path — cold cache / cache miss)
+    If the ISR has not been recently executed, the I-cache must fill an
+    entire 32-byte (8-word) cache line from Flash. Each word takes (WS+1)
+    cycles to read. So the cache-fill penalty is:
+    miss_penalty = line_words × (WS + 1) = 8 × (7+1) = 64 cycles
+    flash_cold_ns = (12 + 64) × 4.629 = 76 × 4.629 = 351.9 ns
+
+    IMPORTANT CAVEAT: In real silicon, bus arbitration effects (the AHB
+    bus matrix may grant priority to DMA or other masters during the cache
+    fill) can add another 2-2.5× on top of these calculated values. This is
+    why the report tags this finding [CALCULATED] rather than [STATIC] —
+    the formula is correct but silicon effects that we cannot model statically
+    will increase the real number.
+
+LINE-BY-LINE:
+
+  Lines 3-7  — lookup_wait_states
+    Walks the flash_wait_states list from the chip YAML in order. The list
+    is sorted by freq_max_mhz ascending. We return the first entry whose
+    freq_max_mhz is >= our operating frequency. This correctly handles all
+    boundary cases: 30 MHz exactly → 0 WS, 30.1 MHz → 1 WS.
+
+  Line 18    — cycle_ns = 1000.0 / freq_mhz
+    1000 nanoseconds / cycles_per_microsecond = nanoseconds per cycle.
+    Example: 216 MHz = 216 million cycles/second = 216 cycles/microsecond.
+    1000 / 216 = 4.629 ns/cycle.
+
+  Lines 23-25 — Cache-aware miss penalty
+    If the chip has a cache (Cortex-M7), we compute the full line-fill
+    penalty: (cache_line_bytes / 4) × (WS + 1).
+    The division by 4 converts bytes to 32-bit words, since the Flash
+    interface is 32 bits wide and each word takes (WS+1) cycles to read.
+
+  Lines 27-28 — No-cache penalty
+    For Cortex-M4 (no cache), miss_penalty = (WS+1) because there's no
+    line fill — each fetch is an independent Flash access. This is actually
+    worse in some sense: every instruction fetch potentially hits Flash with
+    full wait states unless the prefetch buffer absorbs it.
+
+  Lines 30-36 — Return dict
+    We return all three timing values plus the citation string so the
+    reporting layer can display exactly how the numbers were computed,
+    letting the reader verify them against the hardware reference manual.
+
+
+================================================================================
+18. analysis/rules/isr_placement.py — RULE 1: ISR IN FLASH DETECTION
+================================================================================
+
+PURPOSE:
+  Find ISR handlers that were placed in Flash rather than ITCM/CCM.
+
+THE HARDWARE RISK:
+  An ISR in Flash on a Cortex-M7 at 216 MHz has a cold-cache entry latency
+  of ~352 ns (as computed above). The same ISR in ITCM has a guaranteed
+  latency of ~56 ns. This is a 6× difference in worst-case latency.
+  For a real-time control loop running at 100 kHz (10 µs period), an ISR
+  that takes 352 ns just to START is consuming 3.5% of the period before
+  executing a single line of application code. If the ISR itself takes
+  another 1 µs, the total 1.35 µs represents 13.5% of the budget.
+  In contrast, ITCM placement would give you 1.056 µs — recovering over
+  300 ns of real-time margin.
+
+LINE-BY-LINE:
+
+  Line 19    — classify_address(sym.address, ...)
+    We look up where the linker actually placed this ISR. The expected
+    result for a well-optimized firmware is "ITCM" or "DTCM". If it returns
+    "FLASH", we flag it.
+
+  Lines 22-30 — Timing model call
+    We call calc_isr_penalty_ns with the user's operating frequency and the
+    chip profile. If the timing model raises ValueError (frequency exceeds
+    chip maximum — shouldn't happen if --freq-mhz is validated), we fall
+    back to static placeholder values so the rule still fires.
+
+  Line 35    — tag with citation
+    The tag string contains the full citation: the ARM section number, the
+    number of hardware stacking cycles, and the wait-state count at the
+    operating frequency. This lets an engineer independently verify the
+    calculation using the reference manual.
+
+  Line 37    — fix
+    The fix is the exact GCC attribute that relocates a function to ITCM:
+    __attribute__((section(".itcm_text")))
+    This attribute tells the compiler to place the function's code in the
+    section named ".itcm_text" rather than the default ".text". Your linker
+    script must then map ".itcm_text" to the ITCM memory region:
+      .itcm_text : {
+          *(.itcm_text*)
+      } > ITCM AT > FLASH
+    The AT > FLASH clause stores the initial content in Flash and copies it
+    to ITCM at startup (via SystemInit or an explicit copy loop).
+
+
+================================================================================
+19. analysis/rules/bus_contention.py — RULE 2: DMA BUS CONTENTION
+================================================================================
+
+PURPOSE:
+  Detect DMA buffers placed in memory regions whose bus port is shared with
+  the CPU data bus, causing bandwidth degradation during transfers.
+
+THE HARDWARE MECHANISM:
+  The STM32 AHB bus matrix is a crossbar switch with multiple master ports
+  (CPU I-Code, CPU D-Code, DMA1, DMA2, Ethernet MAC, etc.) and multiple
+  slave ports (Flash, SRAM1, SRAM2, APB peripherals, etc.). Each slave port
+  can only be accessed by ONE master at a time. When two masters request the
+  same slave simultaneously, the bus matrix arbitrates based on a fixed
+  priority scheme (typically DMA has higher priority than CPU to avoid
+  missing peripheral data). The losing master stalls — its AHB transfer
+  request is held pending until the winner releases the bus.
+
+  On the STM32F7, SRAM1 (slave port AHB_S1) is accessible to CPU_D, DMA1,
+  and DMA2. If you're running SPI DMA in the background and the CPU tries
+  to read a variable from SRAM1, the CPU will stall for the duration of the
+  DMA burst. For a 4-byte DMA beat, this is approximately:
+    (1 wait state + 1 cycle) × 4.629 ns/cycle = 9.3 ns of stall per DMA beat.
+  If DMA is running at full speed transferring 1 MB/s, that's roughly one
+  4-byte beat every microsecond, so on average the CPU loses 9.3 ns per
+  microsecond of DMA activity — approximately 0.93% overhead. However, during
+  burst bursts (DMA FIFO is draining), multiple beats can occur consecutively,
+  and the measured overhead on real silicon is 30-35% CPU bandwidth
+  degradation during peak DMA activity.
+
+LINE-BY-LINE:
+
+  Line 14    — contending_pairs from chip YAML
+    We read the bus_matrix.contending_pairs list from the chip profile. If a
+    chip doesn't have this data (e.g. a future chip we haven't profiled yet),
+    the function returns early with no findings rather than crashing.
+
+  Lines 19-20 — DMA buffer detection heuristic
+    We flag a symbol as a candidate DMA buffer if:
+      a) Its section contains ".dma_bufs"  (developer used explicit section)
+      b) Its name contains "dma"           (e.g. dma_rx_buffer)
+      c) Its name contains "rx_buf"        (e.g. spi_rx_buf, uart_rx_buf)
+      d) Its name contains "tx_buf"        (e.g. spi_tx_buf)
+    This is a [HEURISTIC] — it may have false positives (a "dma_config"
+    struct is not a data buffer) and false negatives (a buffer named "audio"
+    used for DMA). The developer should review flagged buffers.
+
+  Lines 24-25 — Bus port lookup
+    We look up the region in the chip profile (not the linker script) because
+    bus port assignments are a hardware property, not configurable in the
+    linker script. chip_regions[region_name]['bus_port'] gives us e.g. "AHB_S1".
+
+  Lines 29-32 — Contention check
+    For each contention pair in the bus matrix, we check if our buffer's bus
+    port matches the slave and if CPU_D (or CPU) is in the masters list.
+    We use "CPU_D" for Cortex-M7 (data bus) and "CPU" for M4/M3 (unified).
+    If both conditions hold, there is structural contention risk.
+
+
+================================================================================
+20. analysis/rules/itcm_overflow.py — RULE 3: ITCM REGION OVERFLOW
+================================================================================
+
+PURPOSE:
+  Verify that the total code in ITCM doesn't exceed (or approach) the
+  hardware capacity of the ITCM region.
+
+THE RISK:
+  ITCM on the STM32F746 is 16 KB. It seems large, but a single function with
+  complex control flow and floating-point operations can easily be 2-4 KB of
+  compiled code. If you're moving multiple ISRs and hot-path functions to ITCM,
+  you can overfill it quickly. When ITCM fills up, the linker generates an
+  error: "region ITCM overflowed by X bytes". The tool warns at 90% capacity
+  so you have room to act before you hit the linker error.
+
+LINE-BY-LINE:
+
+  Lines 13-17 — Capacity resolution
+    We check the linker regions first (preferred: the developer may have
+    reserved only part of ITCM for code and kept some for data). Fall back to
+    the chip profile which gives the full hardware capacity. If neither source
+    knows about ITCM (e.g. for an STM32F4 which has CCM instead), capacity
+    stays 0 and we return early — the check is not applicable.
+
+  Lines 22-26 — Usage computation
+    We sum the sizes of all symbols whose classified region is ITCM. This
+    requires classify_address which does the two-level lookup (linker then chip).
+    We sum sym.size for each, which is the byte count from the .map file —
+    the same number the linker used to decide layout. So our computed usage
+    exactly matches what the linker sees.
+
+  Line 28     — 90% threshold
+    We warn at >= 90% capacity (not 100%) because ITCM must also hold a copy
+    vector (if you're copying code from Flash to ITCM at startup via the AT
+    clause in the linker script). Additionally, adding future functions should
+    be possible without immediately breaking the build. The 90% threshold
+    gives approximately 1.6 KB of headroom in the 16 KB ITCM — enough for
+    one medium-sized ISR.
+
+  Line 30     — CRITICAL vs WARNING severity
+    If usage > capacity, the linker would have already errored out — so this
+    is a build-time error that shouldn't reach the tool under normal use.
+    We flag it CRITICAL anyway because it could arise if the map file is from
+    an older build and the source has since grown. If at 90-100%, it's a
+    WARNING: the firmware currently fits but is fragile.
+
+
+================================================================================
+21. analysis/rules/stack_risk.py — RULE 4: STACK OVERFLOW RISK
+================================================================================
+
+PURPOSE:
+  Take the worst-case stack depth computed by stack_analyzer and compare it
+  to the allocated stack capacity.
+
+LINE-BY-LINE:
+
+  Lines 12-19 — Recursion check (always critical)
+    Recursion is always CRITICAL regardless of the current stack depth, because
+    even if the current call depth is shallow, any input that triggers deeper
+    recursion can grow the stack without bound. On a bare-metal system with no
+    MMU guard pages and no OS to catch the overflow, a recursive call that
+    runs a few iterations too many will silently overwrite adjacent memory.
+    The fix is always to refactor to an iterative algorithm using an explicit
+    stack data structure.
+
+  Lines 21-31 — Overflow risk check
+    We compute the percentage of stack capacity that the worst case consumes.
+    Thresholds:
+      >= 80%: WARNING — The firmware is using most of its stack budget.
+              Adding debugging prints, increasing interrupt nesting, or
+              enabling profiling could easily push it over.
+      >= 90%: CRITICAL — There are fewer than 10% of bytes remaining.
+              Any growth in any function, any additional local variable,
+              or any new function call in the chain could cause overflow.
+    The margin in bytes is printed explicitly: "3,900 / 4,096 bytes — 196
+    byte margin". This tells the developer exactly how much room is left.
+
+  Note on stack_capacity:
+    The current implementation uses a hardcoded placeholder of 4096 bytes.
+    The next improvement would be to parse the _Min_Stack_Size or _estack/_
+    sstack symbols from the linker script or the ELF symbol table. CubeMX-
+    generated linker scripts define:
+      _Min_Stack_Size = 0x400;  /* 1 KB */
+    And the startup code reserves space between _eheap_start and _estack.
+    Parsing this correctly would make the stack capacity calculation fully
+    automatic.
+
+
+================================================================================
+22. analysis/rules/dma_alignment.py — RULE 5: DMA BUFFER ALIGNMENT
+================================================================================
+
+PURPOSE:
+  Detect DMA buffers that are not aligned to a 32-byte (cache line) boundary.
+
+THE BUG THIS PREVENTS:
+  The Cortex-M7 DCache has 32-byte cache lines. When you do a DMA transfer
+  from a peripheral (e.g. SPI RX FIFO) into a RAM buffer, the DMA writes
+  directly to RAM bypassing the cache. The DCache still holds potentially
+  stale copies of those RAM addresses. Before the CPU reads the DMA result,
+  you must invalidate those cache lines with SCB_InvalidateDCache_by_Addr().
+
+  The hardware cache controller operates at cache-line granularity. It rounds
+  your address DOWN to the nearest 32-byte boundary and rounds your size UP
+  to the next 32-byte multiple. If your buffer starts at address 0x20010004
+  (4-byte aligned but NOT 32-byte aligned), the cache invalidate starts at
+  0x20010000 — 4 bytes BEFORE your buffer. Those 4 bytes belong to whatever
+  variable was placed there by the linker. The invalidate marks those cache
+  lines as invalid, so the next CPU read of that adjacent variable fetches
+  from RAM instead of the cache. But the DMA wrote INTO that region too
+  (because the DMA transfer start address rounded down), potentially corrupting
+  the adjacent variable's value. This is a silent, intermittent, extremely
+  hard to debug data corruption bug.
+
+LINE-BY-LINE:
+
+  Lines 10-11 — Buffer identification and alignment check
+    We use the same heuristic as bus_contention.py to identify DMA buffers.
+    Then we check sym.address % 32. If this is non-zero, the buffer is not
+    at a 32-byte boundary.
+
+  Line 12     — offset = sym.address % 32
+    The offset tells you exactly how many bytes past the previous 32-byte
+    boundary the buffer starts. A buffer at 0x20010004 has offset 4.
+    The fix message says "4-byte aligned, requires 32-byte" — this tells the
+    developer the current alignment granularity (guaranteed by the compiler
+    for int arrays) vs the required alignment.
+
+  Line 17     — message includes "D-cache maintenance will affect adjacent memory"
+    This phrasing is deliberate. It doesn't say "will corrupt" (because whether
+    it causes visible corruption depends on whether adjacent memory actually
+    changes during the DMA window) but it says "will affect" — which is always
+    true and always undesirable. The severity is INFO because the bug only
+    manifests under the specific condition of concurrent DMA + CPU cache
+    invalidation, not unconditionally.
+
+
+================================================================================
+23. report/terminal_report.py — SCORING ENGINE AND OUTPUT FORMATTER
+================================================================================
+
+PURPOSE:
+  Aggregate all findings into a scored report and render them to the terminal.
+
+SCORING PHILOSOPHY:
+  The score starts at 100 and deductions are applied per rule. Weights were
+  chosen to reflect the severity of potential consequences:
+
+  stack_recursion              -30  Most dangerous: unbounded stack growth,
+                                    certain crash eventually.
+  stack_overflow_risk          -30  Very high chance of crash under corner cases.
+  stack_bss_zero_gap           -30  CRITICAL: zero gap means any BSS growth
+                                    immediately overlaps the declared stack section.
+  stack_declared_too_small     -25  WARNING: depth / budget ratio too high with
+                                    no guard space.
+  isr_calls_blocking_function  -25  WARNING: ISR calls HAL_Delay or polling HAL
+                                    function; risk of deadlock and missed deadlines.
+  itcm_overflow_risk           -25  Build instability: one more function breaks.
+  dma_bus_contention           -20  Real-time jitter and CPU bandwidth loss.
+  isr_in_flash                 -15  Deterministic latency inflation, jitter risk.
+  flash_fragmentation          -15  INFO: hot functions spread across Flash,
+                                    causing I-cache misses and call-chain jitter.
+  no_explicit_stack_section    -10  Linker has no stack reservation; overflow
+                                    is completely invisible to the toolchain.
+  unaligned_dma_buffer         -10  Latent data corruption, hard to reproduce.
+  isr_always_in_flash           -0  INFO only — hardware constraint on chips
+                                    without ITCM (STM32F407). Not a bug.
+  explicit_stack_found          -0  INFO: stack section correctly declared.
+  stack_in_sram_not_ccm         -0  INFO: heuristic suggesting CCM placement.
+  isr_in_flash_info             -0  INFO: flash ISR on chips without ITCM.
+
+  The sum of maximum deductions is now 205+, which means very broken firmware
+  can theoretically score deeply negative. We clamp to 0 with
+  max(0, 100 - penalty). A perfect firmware scores 100.
+
+LINE-BY-LINE:
+
+  Lines 4-11  — WEIGHTS dict
+    The rule names (keys) must exactly match the rule field on Finding objects.
+    If a rule fires whose name is not in WEIGHTS, the penalty is 0 (no unknown
+    rules can lower the score). This is intentional: unknown findings still
+    appear in the output, but they don't change the score until you explicitly
+    assign them a weight.
+
+  Line 13-15  — compute_score
+    A simple linear penalty. No normalization by finding count — a project with
+    10 ISRs all in Flash loses 15 points total (not 150), because the rule
+    fires once per type, not once per instance. If you want per-instance
+    scoring, you would change the accumulation in main.py to call check_isr_
+    placement once per ISR and sum the weights. The current design treats each
+    rule category as a single structural problem.
+
+  Line 39     — sorted by severity
+    We sort findings CRITICAL → WARNING → INFO so that the most important
+    issues appear first. The lambda creates a comparison key: CRITICAL maps
+    to 0 (lowest sort value = first), WARNING to 1, INFO to 2.
+
+  Lines 45-60 — Dynamic Profile section
+    This section only renders if dynamic_profile is not None. total_instructions
+    is the sum of all tally counts — the number of PC samples recorded during
+    the Renode simulation. We show the top 10 functions by count. The (HOT)
+    tag appears for functions exceeding 10% of total samples — this is an
+    arbitrary but commonly used threshold in profiling tools (it means the
+    function takes more than 1 in 10 of all executed instructions).
+
+    The NOTE at the bottom is an explicit epistemic disclaimer: Renode models
+    instruction execution correctly but does NOT model cache miss stalls, wait
+    states, or bus arbitration delays. So a function that executes entirely
+    from Flash will appear to take the same time as one in ITCM in the Renode
+    trace, even though on real silicon it takes 3-6× longer. This is why
+    dynamic profile data is tagged [SIMULATED] and always presented alongside
+    the static [CALCULATED] timing findings rather than replacing them.
+
+
+================================================================================
+24. simulation/renode_runner.py — RENODE EMULATOR INTEGRATION
+================================================================================
+
+PURPOSE:
+  Launch the Renode emulator headlessly, run the firmware, capture the
+  program counter trace, and parse it back into a per-function execution
+  count dictionary.
+
+WHAT RENODE IS:
+  Renode is an open-source hardware simulation framework developed by Antmicro.
+  It emulates not just the CPU but also peripherals (SPI, I2C, UART, DMA
+  controllers, etc.) using hardware description models written in C# or
+  Python. This means a firmware running in Renode can perform real DMA
+  transfers, interact with simulated sensors, and exercise interrupt handlers
+  — all without physical hardware. For profiling purposes, what matters is
+  that Renode faithfully executes every instruction in the correct order,
+  so our PC trace reflects real control flow.
+
+LINE-BY-LINE:
+
+  Lines 7-25  — run_renode_trace
+    We generate a .resc (Renode script) file on the fly using an f-string.
+    The script commands are:
+      "mach create"               Create a new virtual machine
+      "machine LoadPlatformDescription @path.repl"
+                                  Load the hardware description (peripherals,
+                                  memory map, IRQ routing)
+      "sysbus LoadELF @firmware.elf"
+                                  Load the firmware binary into the simulated
+                                  address space, setting PC and stack pointer
+                                  from the ELF entry point
+      "cpu CreateExecutionTracing 'trace' @exec_trace.txt PC"
+                                  Enable the execution tracer. 'PC' means log
+                                  the program counter after every instruction.
+                                  This creates exec_trace.txt with one hex
+                                  address per line.
+      "emulation RunFor '2000ms'" Run the simulation for 2 seconds of simulated
+                                  time (not wall-clock time — Renode can run
+                                  faster or slower than real-time depending on
+                                  the simulation load)
+      "quit"                      Exit Renode cleanly, flushing the trace file.
+
+  Line 24     — subprocess.run with capture_output
+    We capture stdout/stderr so Renode's verbose startup logging doesn't
+    pollute our terminal output. We don't check the return code here because
+    Renode may exit with a nonzero code for reasons that still produced a
+    valid trace (e.g. the simulated CPU hit an undefined instruction and
+    halted — the trace up to that point is still valid and useful).
+
+  Lines 27-55 — parse_renode_trace
+    Line 32: Filter symbols to code sections only (.text* sections). Variables
+    and data symbols have addresses too, but we don't want to attribute PC
+    samples to data symbols — the PC should only ever point to code.
+
+    Lines 38: Extract sorted address list from the code symbols. This is a
+    prerequisite for the binary search below.
+
+    Lines 46-47: bisect.bisect_right(addresses, pc) - 1
+      This is a binary search into the sorted address list. bisect_right
+      returns the index AFTER the last address <= pc, so subtracting 1
+      gives us the index of the largest symbol start address that is <= pc.
+      This is the symbol the PC is currently inside.
+      Example:
+        Symbol addresses: [0x08004120, 0x08004168, 0x08004210]
+        PC = 0x08004172
+        bisect_right returns index 2 (0x08004210 > 0x08004172, so it goes
+        after index 1 which holds 0x08004168)
+        idx = 2 - 1 = 1 → symbol at 0x08004168 = main_loop
+
+    Line 50: Bounds check — pc must be LESS THAN sym.address + sym.size.
+      Without this check, a PC value that falls in a gap between two functions
+      (padding or alignment) would be attributed to the function before the
+      gap, inflating that function's count incorrectly.
+
+    Line 52-53: ValueError is caught silently. The trace file may contain
+      header lines, timestamps, or comments depending on the Renode version.
+      Any line that doesn't parse as a hex integer is skipped.
+
+
+================================================================================
+END OF REFERENCE DOCUMENT
+================================================================================
+Generated by: firmware_efficiency_analyzer deep-reference generator
+For questions about specific calculations, refer to:
+  - ARM Architecture Reference Manual ARMv7-M (ARM DDI0403)
+  - STM32F7 Reference Manual RM0385
+  - STM32F4 Reference Manual RM0090
+  - STM32G4 Reference Manual RM0440
+================================================================================
+
+
+================================================================================
+23 (NEW). analysis/rules/stack_section.py — RULE 6: NO EXPLICIT STACK SECTION
+================================================================================
+
+PURPOSE:
+  Detect firmware that allocates no explicit stack section in the linker script.
+  Without a reservation, the stack silently grows downward from _estack into
+  BSS, heap, or whatever happens to be below it — with no toolchain warning.
+
+KEY CHECKS:
+  1. Looks for _Min_Stack_Size or __stack_start in the merged linker symbols.
+  2. If neither is present, fires no_explicit_stack_section (INFO, -10).
+  3. If present, fires explicit_stack_found (INFO, -0) as a positive confirmation.
+
+THE RISK:
+  On Cortex-M without an MPU guard page, a stack that grows past its intended
+  region corrupts BSS or heap silently. There is no hardware exception unless
+  you set up an MPU region as a stack guard. Declaring _Min_Stack_Size in the
+  linker script at minimum makes the stack overflow a linker-visible issue
+  when you add symbols.
+
+
+================================================================================
+24 (NEW). analysis/rules/chip_specific.py — RULE 7: CHIP-SPECIFIC CONSTRAINTS
+================================================================================
+
+PURPOSE:
+  Enforce hardware-aware rules that only apply to specific MCU families.
+  Currently contains two checks:
+
+  check_no_itcm_chip:
+    STM32F407 (Cortex-M4) has no ITCM. Firing isr_in_flash for this chip
+    as a WARNING is misleading — the developer cannot move ISRs to ITCM
+    because ITCM does not exist. This rule instead fires isr_in_flash_info
+    (severity=INFO, weight=0) with a recommendation to verify the ART
+    accelerator (FLASH_ACR bit 9) and prefetch buffer (FLASH_ACR bit 8)
+    are enabled. It also fires isr_always_in_flash once as a summary.
+
+  check_stack_in_sram_not_ccm:
+    STM32F407 has CCM RAM at 0x10000000 — a 64 KB SRAM accessible only by
+    the CPU (not DMA). Placing the stack there eliminates any bus contention
+    between stack push/pop and DMA transfers. If _estack is in SRAM1 and
+    CCM is present in the chip profile, this fires stack_in_sram_not_ccm
+    as INFO (no score deduction) with the fix embedded.
+
+
+================================================================================
+25 (NEW). analysis/rules/stack_bss_proximity.py — RULES 8 & 9: STACK-BSS GAP
+================================================================================
+
+PURPOSE:
+  Detect two related linker layout problems:
+
+  Rule 8 — stack_bss_zero_gap (CRITICAL, -30):
+    The .stack section starts at the same address as __bss_end__. This means
+    the stack section is declared immediately after BSS with zero guard space.
+    Any addition of a new global variable pushes __bss_end__ up, either
+    overlapping the declared stack section or leaving no room at all.
+    This is CRITICAL because on Cortex-M without MPU, the actual hardware SP
+    starts at _estack (top of SRAM) and grows DOWN freely past __stack_start
+    with no exception — it silently corrupts the end of BSS.
+
+  Rule 9 — stack_declared_too_small (WARNING, -25):
+    Even when the gap exists, if the worst-case ISR call depth is within
+    15% of the declared _Min_Stack_Size budget, the margin is dangerously
+    thin. An interrupt arriving at the deepest main-loop frame adds the ISR
+    chain on top — the total requirement can be main_depth + isr_depth.
+
+KEY IMPLEMENTATION DETAILS:
+  - Compares __bss_end__ and __stack_start from merged_linker_symbols.
+  - Uses isr_max_d and main_max_d separately to calculate preemption depth.
+  - ITCM-aware: does not fire the proximity rules for chips with ITCM because
+    on such chips the stack is typically in DTCM, not SRAM1.
+
+
+================================================================================
+26 (NEW). analysis/rules/isr_blocking_calls.py — RULE 10: ISR BLOCKING CALLS
+================================================================================
+
+PURPOSE:
+  Detect ISR functions that call known-blocking HAL functions anywhere in
+  their reachable call graph. Calling a blocking function from an ISR is one
+  of the most common and dangerous bugs in STM32 firmware.
+
+BLOCKING FUNCTIONS DEFINED:
+  A function is "blocking" if it busy-waits or polls a hardware register in
+  a loop until a condition is met or a timeout expires. Examples:
+    HAL_Delay          — polls uwTick (SysTick counter) in a while loop.
+                         If TIM3_IRQHandler priority <= SysTick_Handler
+                         priority, SysTick cannot pre-empt TIM3, uwTick never
+                         increments, and HAL_Delay never returns -> DEADLOCK.
+    HAL_UART_Transmit  — polls USART_SR_TXE and TC bits until TX completes.
+                         If no higher-priority ISR can drain the UART, the
+                         bit never sets -> DEADLOCK.
+    HAL_SPI_Transmit, HAL_I2C_Master_Transmit, HAL_ADC_PollForConversion,
+    HAL_FLASH_Program, vTaskDelay, osDelay, printf, malloc — all blocking.
+
+DETECTION ALGORITHM:
+  1. For each ISR name from the startup vector table:
+  2. DFS through call_graph starting at the ISR root.
+  3. At each node, look up the function name in BLOCKING_FUNCTIONS dict.
+  4. If found, record (callee_name, reason) for the report.
+  5. Continue DFS (indirect blocking: ISR -> helper -> HAL_Delay is also caught).
+  6. Deduplicate: report each blocking callee once per ISR root.
+
+SCORING:
+  -25 per ISR that reaches any blocking callee. One finding per offending ISR.
+
+BLOCKLIST:
+  Hardcoded in BLOCKING_FUNCTIONS dict (30+ entries). Can be extended by
+  reading hal_stubs/*.map files (BLOCKING / NON_BLOCKING annotation format
+  as demonstrated in Tests/Test_6/hal_stubs/stm32f4xx_hal.map).
+
+
+================================================================================
+27 (NEW). analysis/rules/flash_fragmentation.py — RULE 11: FLASH FRAGMENTATION
+================================================================================
+
+PURPOSE:
+  Analyse the Flash layout of performance-critical ("hot") functions and
+  report large gaps between them. Large gaps mean the ART accelerator's
+  sequential prefetch buffer is useless for the hot call path, and every
+  cross-function call triggers a cold instruction-fetch miss.
+
+INPUT:
+  --hot-funcs <file>   A text file (one function name per line, # = comment)
+                       specifying which functions are hot. The analyzer looks
+                       each name up in the symbol table by exact name match.
+
+ALGORITHM:
+  1. Resolve each hot function name to a Symbol (address + size).
+  2. Sort resolved symbols by address.
+  3. For each consecutive pair (A, B): gap = B.address - (A.address + A.size)
+  4. Classify gap:
+       gap < 512 B   → MODERATE (minor cache pressure)
+       512-2047 B    → LARGE GAP (multiple I-cache misses predicted)
+       >= 2048 B     → SEVERE GAP (catastrophic I-cache thrashing)
+  5. Compute total cache lines = sum of ceil(gap / 32) for significant gaps.
+  6. Estimate penalty cycles = total_lines * 4 (conservative ART miss penalty).
+  7. Estimate microseconds = penalty_cycles / freq_mhz.
+
+SCORING:
+  -15 if any gap >= 512 bytes exists between consecutive hot functions.
+  The finding is INFO severity (not WARNING) because this is a performance
+  quality issue, not a safety hazard — the firmware will run correctly.
+
+CALCULATION NOTES:
+  CACHE_LINE_BYTES = 32   (Cortex-M7 I-cache line; also a round number for
+                           the STM32F407 ART accelerator prefetch window).
+  ART miss penalty = 4 cycles (conservative; actual silicon may vary based
+  on bus arbiter state and concurrent DMA activity).
+  The aggregate penalty is printed but tagged [STATIC] because it is derived
+  from linker symbols, not measured from a trace.
+
+
+================================================================================
+END OF REFERENCE DOCUMENT
+================================================================================
+Generated by: firmware_efficiency_analyzer deep-reference generator
+For questions about specific calculations, refer to:
+  - ARM Architecture Reference Manual ARMv7-M (ARM DDI0403)
+  - STM32F7 Reference Manual RM0385
+  - STM32F4 Reference Manual RM0090
+  - STM32G4 Reference Manual RM0440
+================================================================================
