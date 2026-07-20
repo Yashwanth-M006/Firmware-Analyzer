@@ -1,4 +1,4 @@
-# Project 1: golden_baseline
+# Test_2: golden_baseline
 
 ## What this project tests
 
