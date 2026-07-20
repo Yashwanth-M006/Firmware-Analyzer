@@ -1,4 +1,4 @@
-# Project 2: isr_in_itcm (STM32F746, Cortex-M7)
+# Test_3: isr_in_itcm (STM32F746, Cortex-M7)
 
 ## What this project tests
 
