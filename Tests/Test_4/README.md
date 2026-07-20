@@ -1,4 +1,4 @@
-# Project 3: recursive_isr (STM32F407, Cortex-M4)
+# Test_4: recursive_isr (STM32F407, Cortex-M4)
 
 ## What this project tests
 
